@@ -2,7 +2,7 @@
   "name": "cnc-sinumerik-mbl",
   "displayName": "cnc-sinumerik-mbl",
   "description": "VSC Erweiterung für Sinumerik Dateien.",
-  "version": "0.0.19",
+  "version": "0.0.20",
   "publisher": "sshDevelopmentUG",
   "repository": {
     "url": "https://github.com/ssh-Development/cnc-sinumerik-mbl.git/"
@@ -45,10 +45,36 @@
       {
         "command": "cnc-sinumerik-mbl.removeHiddenCode",
         "title": "Verdeckte Zeichen entfernen"
+      },
+      {
+        "command": "cnc-sinumerik-mbl.replaceZ",
+        "title": "Tiefste Z durch Z=R01 ersetzen"
+      },
+      {
+        "command": "cnc-sinumerik-mbl.optimizeRapid",
+        "title": "Doppelte G0-Sätze entfernen"
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "cnc-sinumerik-mbl.replaceZ",
+          "when": "editorLangId == sinumerik || editorLangId == sinumerikone"
+        },
+        {
+          "command": "cnc-sinumerik-mbl.optimizeRapid",
+          "when": "editorLangId == sinumerik || editorLangId == sinumerikone"
+        }
+      ],
       "editor/context": [
+        {
+          "command": "cnc-sinumerik-mbl.optimizeRapid",
+          "when": "(editorLangId == sinumerik || editorLangId == sinumerikone) && editorHasSelection"
+        },
+        {
+          "command": "cnc-sinumerik-mbl.replaceZ",
+          "when": "(editorLangId == sinumerik || editorLangId == sinumerikone) && editorHasSelection"
+        },
         {
           "command": "cnc-sinumerik-mbl.activateSinumerik",
           "when": "editorLangId != sinumerik"

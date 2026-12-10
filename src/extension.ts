@@ -3,6 +3,8 @@
 import * as vscode from 'vscode';
 import { PropertyDefenition } from './toolCallModel';
 import { StringPropertyDefenition } from './toolCallModel';
+import { replaceZ, zReplacement } from './ncZReplacer';
+import { optimizeRapid } from './ncRapidOptimizer';
 
 let diagnosticCollection: vscode.DiagnosticCollection;
 const config = vscode.workspace.getConfiguration('cnc-sinumerik-mbl');
@@ -97,6 +99,91 @@ export function activate(context: vscode.ExtensionContext) {
 
 		vscode.window.showInformationMessage(counter + ' Zeilen entfernt!');
 
+	}));
+
+	context.subscriptions.push(vscode.commands.registerCommand('cnc-sinumerik-mbl.replaceZ', async () => {
+		var editor = vscode.window.activeTextEditor;
+		if (!editor) {
+			return; // No open text editor
+		}
+
+		var document = editor.document;
+		var selections = editor.selections.filter(s => !s.isEmpty);
+
+		if (selections.length === 0) {
+			vscode.window.showWarningMessage('Bitte zuerst den Bereich markieren, in dem Z ersetzt werden soll.');
+			return;
+		}
+
+		var replacements: { selection: vscode.Selection, text: string }[] = [];
+		var alreadyReplaced = false;
+
+		for (const selection of selections) {
+			var result = replaceZ(document.getText(selection));
+			if (result.changed) {
+				replacements.push({ selection: selection, text: result.text });
+			}
+			else if (result.reason === 'alreadyReplaced') {
+				alreadyReplaced = true;
+			}
+		}
+
+		if (replacements.length === 0) {
+			if (alreadyReplaced) {
+				vscode.window.showInformationMessage('Auswahl enthält bereits ' + zReplacement + '.');
+			}
+			else {
+				vscode.window.showInformationMessage('Keine absoluten Z-Werte in der Auswahl gefunden.');
+			}
+			return;
+		}
+
+		await editor.edit(eb => {
+			for (const r of replacements) {
+				eb.replace(r.selection, r.text);
+			}
+		});
+
+		vscode.window.showInformationMessage('Tiefste Z ersetzt durch ' + zReplacement + '.');
+	}));
+
+	context.subscriptions.push(vscode.commands.registerCommand('cnc-sinumerik-mbl.optimizeRapid', async () => {
+		var editor = vscode.window.activeTextEditor;
+		if (!editor) {
+			return; // No open text editor
+		}
+
+		var document = editor.document;
+		var selections = editor.selections.filter(s => !s.isEmpty);
+
+		if (selections.length === 0) {
+			vscode.window.showWarningMessage('Bitte zuerst den Bereich markieren, in dem doppelte G0-Sätze entfernt werden sollen.');
+			return;
+		}
+
+		var replacements: { selection: vscode.Selection, text: string }[] = [];
+		var removed = 0;
+
+		for (const selection of selections) {
+			var result = optimizeRapid(document.getText(selection));
+			if (result.removed > 0) {
+				replacements.push({ selection: selection, text: result.text });
+				removed += result.removed;
+			}
+		}
+
+		if (replacements.length === 0) {
+			vscode.window.showInformationMessage('Keine doppelten G0-Sätze in der Auswahl gefunden.');
+			return;
+		}
+
+		await editor.edit(eb => {
+			for (const r of replacements) {
+				eb.replace(r.selection, r.text);
+			}
+		});
+
+		vscode.window.showInformationMessage(removed + ' doppelte G0-Sätze entfernt!');
 	}));
 
 	context.subscriptions.push(vscode.commands.registerCommand('cnc-sinumerik-mbl.number', async () => {
@@ -428,9 +515,24 @@ export function activate(context: vscode.ExtensionContext) {
 
 				const toolCallPattern = /M6/i;
 
+				//N100 TOOL_CALL("123456", 1)
+				const toolCallFuncPattern = /TOOL_CALL\s*\(\s*("|)([^",)\s]+)("|)\s*(,\s*([^)]*?)\s*|)\)/i;
+
 				const escapeChar = /^\s*\//i;
 
 				var tNo = '';
+
+				// Werkzeugfolge der aktuellen Datei (MPF/SPF)
+				var fileToolNames: string[] = [];
+
+				// REP nur, wenn das Werkzeug bereits verwendet wurde und dazwischen ein anderes Werkzeug eingewechselt war
+				const markRep = (symbol: vscode.DocumentSymbol) => {
+					const name = symbol.name;
+					if (name !== 'T 0' && name !== 'T ' && fileToolNames.at(-1) !== name && fileToolNames.includes(name)) {
+						symbol.detail += ' - REP';
+					}
+					fileToolNames.push(name);
+				};
 
 				for (var i = 0; i < document.lineCount; i++) {
 					var data = document.lineAt(i).text.split(';');
@@ -468,11 +570,7 @@ export function activate(context: vscode.ExtensionContext) {
 								var symbol = new vscode.DocumentSymbol(name, '', vscode.SymbolKind.Property, line.range, line.range);
 								var last = arcFileSymbols.at(-1);
 								if (last) {
-									if (name !== 'T 0') {
-										if (last.children.find(x => x.name === name)) {
-											symbol.detail += ' - REP';
-										}
-									}
+									markRep(symbol);
 									last.children.push(symbol);
 								}
 								toolCallSymbols.push(symbol);
@@ -483,11 +581,7 @@ export function activate(context: vscode.ExtensionContext) {
 								var symbol = new vscode.DocumentSymbol(name, match[4], vscode.SymbolKind.Property, line.range, line.range);
 								var last = arcFileSymbols.at(-1);
 								if (last) {
-									if (name !== 'T 0') {
-										if (last.children.find(x => x.name === name)) {
-											symbol.detail += ' - REP';
-										}
-									}
+									markRep(symbol);
 									last.children.push(symbol);
 								}
 								toolCallSymbols.push(symbol);
@@ -496,7 +590,12 @@ export function activate(context: vscode.ExtensionContext) {
 					}
 
 
-					var match = toolCallPattern.exec(pgmLine);
+					var toolCallFuncMatch = toolCallFuncPattern.exec(pgmLine);
+					if (toolCallFuncMatch) {
+						tNo = toolCallFuncMatch[2];
+					}
+
+					var match = toolCallFuncMatch ?? toolCallPattern.exec(pgmLine);
 					if (match) {
 						var last = toolCallSymbols.at(-1);
 						if (last) {
@@ -509,22 +608,14 @@ export function activate(context: vscode.ExtensionContext) {
 						if (groupSymbol) {
 							var last = arcFileSymbols.at(-1);
 							if (last) {
-								if (name !== 'T 0') {
-									if (last.children.find(x => x.name === name)) {
-										symbol.detail += ' - REP';
-									}
-								}
+								markRep(symbol);
 								groupSymbol.children.push(symbol);
 							}
 						}
 						else {
 							var last = arcFileSymbols.at(-1);
 							if (last) {
-								if (name !== 'T 0') {
-									if (last.children.find(x => x.name === name)) {
-										symbol.detail += ' - REP';
-									}
-								}
+								markRep(symbol);
 								last.children.push(symbol);
 							}
 						}
@@ -564,6 +655,7 @@ export function activate(context: vscode.ExtensionContext) {
 						var symbol = new vscode.DocumentSymbol(mpfName.replaceAll('_', ' '), '', vscode.SymbolKind.Field, line.range, line.range);
 						symbols.push(symbol);
 						arcFileSymbols.push(symbol);
+						fileToolNames = [];
 					}
 
 					var match = spfPattern.exec(line.text);
@@ -572,6 +664,7 @@ export function activate(context: vscode.ExtensionContext) {
 						if (last) {
 							last.range = new vscode.Range(last.range.start, line.range.start);
 						}
+						fileToolNames = [];
 
 						var spfName = match[1];
 						var spfInfo = null;
@@ -1134,6 +1227,8 @@ function updateDiagnostics(document: vscode.TextDocument, collection: vscode.Dia
 				}
 			}
 
+			diagnostics.push(...getPathDiagnostics(document));
+
 			spfDefinitions.forEach(element => {
 				diagnostics.push({
 					code: undefined,
@@ -1146,10 +1241,62 @@ function updateDiagnostics(document: vscode.TextDocument, collection: vscode.Dia
 			});
 
 			collection.set(document.uri, diagnostics);
+		} else if (document.languageId === 'sinumerikone') {
+			collection.clear();
+			collection.set(document.uri, getPathDiagnostics(document));
 		} else {
 			collection.clear();
 		}
 	}
+}
+
+// $PATH: der am häufigsten vorkommende Pfad gilt als richtig (bei Gleichstand der zuerst vorkommende)
+function getPathDiagnostics(document: vscode.TextDocument): vscode.Diagnostic[] {
+	const dirPattern = /^\s*;\s*\$PATH\s*=\s*(.*?)\s*$/i;
+
+	var diagnostics: vscode.Diagnostic[] = [];
+	var pathDefinitions: { path: string, range: vscode.Range }[] = [];
+
+	for (var i = 0; i < document.lineCount; i++) {
+		var line = document.lineAt(i);
+		var match = dirPattern.exec(line.text);
+		if (match) {
+			pathDefinitions.push({ path: match[1].toUpperCase(), range: line.range });
+		}
+	}
+
+	if (pathDefinitions.length < 2) {
+		return diagnostics;
+	}
+
+	var pathCounts = new Map<string, number>();
+	pathDefinitions.forEach(element => {
+		pathCounts.set(element.path, (pathCounts.get(element.path) ?? 0) + 1);
+	});
+
+	var majorityPath = '';
+	var majorityCount = 0;
+	pathCounts.forEach((count, path) => {
+		if (count > majorityCount) {
+			majorityPath = path;
+			majorityCount = count;
+		}
+	});
+
+	pathDefinitions.forEach(element => {
+		if (element.path !== majorityPath) {
+			diagnostics.push({
+				code: undefined,
+				message: 'Pfad weicht ab! Erwartet: ' + majorityPath,
+				range: element.range,
+				severity: vscode.DiagnosticSeverity.Error,
+				source: undefined,
+				relatedInformation: undefined
+			});
+		}
+	});
+
+	return diagnostics;
 }
 
 // This method is called when your extension is deactivated
